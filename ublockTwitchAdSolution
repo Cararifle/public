@@ -45,6 +45,7 @@ twitch-videoad.js text/javascript
         return;
     }
     window.twitchAdSolutionsVersion = ourTwitchAdSolutionsVersion;
+    console.log('[AD DEBUG] Cararifle 68.5.112-r1: backup recovery enabled');
     // Configuration and state shared between window and worker scopes
     function declareOptions(scope) {
         // 'twitch-stitched' catches the twitch-stitched-* DATERANGE class family
@@ -211,6 +212,7 @@ twitch-videoad.js text/javascript
             PinnedBackupPlayerType: null,
             LastCommittedBackupPlayerType: null,
             AllBackupsAdLadenAt: 0,
+            BackupRecovery: null,// Per-break playlist checks. Never persisted or sent to the page.
             LoggedEarlyReloadSkipThisBreak: false,
             EarlyReleasedSources: new Set(),// EarlyAdRelease: playlists ('main' or a backup type) released this break; a released one stays released
             EarlyReleaseCarryOver: false,// EarlyAdRelease: the main playlist was released this break, so keep releasing it after the break until Twitch drops the held block itself
@@ -473,6 +475,9 @@ twitch-videoad.js text/javascript
                     ${describeReleaseJump.toString()}
                     ${fetchWithTimeout.toString()}
                     ${removeClientSideAdSlotMarkers.toString()}
+                    ${playableVariant.toString()}
+                    ${backupIsLive.toString()}
+                    ${checkBackupInBackground.toString()}
                     ${processM3U8.toString()}
                     ${hookWorkerFetch.toString()}
                     ${declareOptions.toString()}
@@ -496,7 +501,7 @@ twitch-videoad.js text/javascript
                     ${replaceServerTimeInM3u8.toString()}
                     ${pruneStreamInfos.toString()}
                     ${createStreamInfo.toString()}
-                    const workerString = getWasmWorkerJs('${twitchBlobUrl.replaceAll("'", "%27")}');
+                    const workerString = getWasmWorkerJs(${JSON.stringify(String(twitchBlobUrl))});
                     declareOptions(self);
                     if (!self.__tasPruneInterval) {
                         self.__tasPruneInterval = setInterval(pruneStreamInfos, 5 * 60 * 1000);
@@ -2151,6 +2156,50 @@ twitch-videoad.js text/javascript
         }
         return fallbackClosestUrl;
     }
+    // A backup can return to live while the main stream still has ads. Require the same
+    // evidence used on main before treating old markers as history. The normal release
+    // and strip path still processes the playlist before it reaches the player.
+    function playableVariant(text) {
+        return text.startsWith('#EXTM3U') && !text.includes('#EXT-X-ENDLIST') && /^#EXTINF:.*\r?\n[^#\s]/m.test(text);
+    }
+    function backupIsLive(text, tagged = hasAdTags(text)) {
+        if (!tagged) return true;
+        if (!EarlyAdRelease || !LiveMarkerBreakEnd || !IsAdStrippingEnabled || !getLiveMarkerAdOver(text, 2).over) return false;
+        const released = earlyReleasePlaylist(text, 2);
+        return !!released && !hasAdTags(released.text);
+    }
+    // During a hold, rotate through existing Twitch variants without delaying the main
+    // poll or opening fresh sessions. A hit is only a hint: the normal path must fetch
+    // the current playlist again before switching. Never play a saved response.
+    async function checkBackupInBackground(state, heldType, realFetch) {
+        if (state.busy || state.ready || Date.now() < state.nextAt) return;
+        const candidate = [...state.sources.values()].find(s => s.type !== heldType);
+        if (!candidate) return;
+        state.sources.delete(candidate.type);
+        state.sources.set(candidate.type, candidate);
+        state.nextAt = Date.now() + 1500;
+        state.busy = true;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 1500);
+        try {
+            const url = new URL(candidate.url);
+            if (url.protocol !== 'https:' || url.username || url.password || url.port ||
+                !/(^|\.)(ttvnw\.net|live-video\.net)$/i.test(url.hostname)) return;
+            const response = await realFetch(candidate.url, { signal: controller.signal, credentials: 'omit', redirect: 'error' });
+            if (response.status !== 200) return;
+            const text = await response.text();
+            if (state.sources.get(candidate.type) !== candidate || !playableVariant(text) || !backupIsLive(text)) return;
+            const edge = getPlaylistEdgeMs(text);
+            if (edge > candidate.edge && /#EXTINF:[^\n]*,live/.test(text)) {
+                state.ready = { candidate, edge, at: Date.now() };
+            }
+        } catch {
+            // A timeout or expired variant must not interrupt playback.
+        } finally {
+            clearTimeout(timer);
+            state.busy = false;
+        }
+    }
     // Core ad-blocking logic: detect ads in m3u8, fetch backup streams, strip ad segments
     async function processM3U8(url, textStr, realFetch) {
         const streamInfo = StreamInfosByUrl[url];
@@ -2249,6 +2298,7 @@ twitch-videoad.js text/javascript
             if (!streamInfo.IsShowingAd) {
                 streamInfo.IsShowingAd = true;
                 streamInfo.AdBreakStartedAt = Date.now();
+                streamInfo.BackupRecovery = { sources: new Map(), nextAt: 0, busy: false, ready: null, preferred: null };
                 const podLengthMatch = textStr.match(/X-TV-TWITCH-AD-POD-LENGTH="(\d+)"/);
                 const podLength = podLengthMatch ? parseInt(podLengthMatch[1], 10) : 1;
                 // Reset early-reload state for new ad break; allow up to one early reload per ad in pod
@@ -2537,6 +2587,7 @@ twitch-videoad.js text/javascript
             let backupCommitFresh = false;// the committed playlist came from a token fetched on this search (a new session)
             let fallbackHasAds = false;
             let isDoingMinimalRequests = false;
+            const recovery = streamInfo.BackupRecovery;
             if (streamInfo.LastPlayerReload > Date.now() - PlayerReloadMinimalRequestsTime) {
                 // When doing player reload there are a lot of requests which causes the backup stream to load in slow. Briefly prefer using a single version to prevent long delays
                 isDoingMinimalRequests = true;
@@ -2656,7 +2707,23 @@ twitch-videoad.js text/javascript
                     playerTypesToTry.push(streamInfo.LastCommittedBackupPlayerType);
                 }
             }
+            // Keep a recovered source first even when the previous hold would have expired.
+            if (recovery?.preferred && !holdingLastResort) {
+                const index = playerTypesToTry.indexOf(recovery.preferred);
+                if (index > 0) playerTypesToTry.unshift(...playerTypesToTry.splice(index, 1));
+            }
+            let recheck = null;
+            if (recovery?.ready && holdingLastResort && !isEnhanced && !isDoingMinimalRequests) {
+                const { candidate, edge, at } = recovery.ready;
+                recovery.ready = null;
+                if (candidate.mainUrl === url && candidate.type !== streamInfo.LastCommittedBackupPlayerType
+                    && Date.now() - at < 4000 && recovery.sources.get(candidate.type) === candidate) {
+                    recheck = { ...candidate, edge };
+                    playerTypesToTry.unshift(candidate.type);
+                }
+            }
             for (let playerTypeIndex = 0; !backupM3u8 && playerTypeIndex < playerTypesToTry.length; playerTypeIndex++) {
+                if (streamInfo.BackupRecovery !== recovery || !streamInfo.IsShowingAd) break;
                 const playerType = playerTypesToTry[playerTypeIndex];
                 const realPlayerType = playerType.replace('-CACHED', '');
                 const failedAt = streamInfo.FailedBackupPlayerTypes.get(realPlayerType);
@@ -2668,16 +2735,19 @@ twitch-videoad.js text/javascript
                     continue;
                 }
                 const isFullyCachedPlayerType = playerType != realPlayerType;
+                const checking = recheck && playerType === recheck.type;
                 for (let i = 0; i < 2; i++) {
                     // This caches the m3u8 if it doesn't have ads. If the already existing cache has ads it fetches a new version (second loop)
                     let isFreshM3u8 = false;
-                    let encodingsM3u8 = streamInfo.BackupEncodingsM3U8Cache[playerType];
+                    let encodingsM3u8 = checking ? recheck.master : streamInfo.BackupEncodingsM3U8Cache[playerType];
                     if (!encodingsM3u8) {
+                        if (checking) break;
                         isFreshM3u8 = true;
                         backupColdTokenFetches++;
                         streamInfo.BreakTokenFetches++;
                         try {
                             const accessTokenResponse = await getAccessToken(streamInfo.ChannelName, realPlayerType);
+                            if (streamInfo.BackupRecovery !== recovery) break;
                             if (accessTokenResponse.status === 200) {
                                 const accessToken = await accessTokenResponse.json();
                                 // Twitch returns streamPlaybackAccessToken in two observed shapes:
@@ -2709,7 +2779,9 @@ twitch-videoad.js text/javascript
                                 }
                                 const encodingsM3u8Response = await fetchWithTimeout(realFetch, urlInfo.href, 8000, 'Usher backup fetch (' + realPlayerType + ')');
                                 if (encodingsM3u8Response.status === 200) {
-                                    encodingsM3u8 = streamInfo.BackupEncodingsM3U8Cache[playerType] = await encodingsM3u8Response.text();
+                                    encodingsM3u8 = await encodingsM3u8Response.text();
+                                    if (streamInfo.BackupRecovery !== recovery) break;
+                                    streamInfo.BackupEncodingsM3U8Cache[playerType] = encodingsM3u8;
                                     // Reset detection diagnostic counter on success — token fetched, m3u8 fetched.
                                     streamInfo.ConsecutiveTokenFetchFailures = 0;
                                     streamInfo.LoggedTokenFailureStreak = false;
@@ -2741,12 +2813,35 @@ twitch-videoad.js text/javascript
                         try {
                             const streamM3u8Url = getStreamUrlForResolution(encodingsM3u8, currentResolution, streamInfo, isEnhanced && !!streamInfo.ModifiedM3U8 && streamInfo.IsUsingModifiedM3U8);
                             backupVariantByType[playerType] = describeVariant(encodingsM3u8, streamM3u8Url);
-                            const streamM3u8Response = await fetchWithTimeout(realFetch, streamM3u8Url, 8000, 'Backup variant fetch (' + playerType + ')');
+                            if (checking && streamM3u8Url !== recheck.url) break;
+                            const variantFetch = checking
+                                ? (uri, opts) => realFetch(uri, { ...opts, credentials: 'omit', redirect: 'error' })
+                                : realFetch;
+                            const streamM3u8Response = await fetchWithTimeout(variantFetch, streamM3u8Url, checking ? 1500 : 8000, 'Backup variant fetch (' + playerType + ')');
                             if (streamM3u8Response.status == 200) {
                                 const m3u8Text = absolutizePlaylistUris(await streamM3u8Response.text(), streamM3u8Url);
                                 if (m3u8Text) {
-                                    const backupHasAds = hasAdTags(m3u8Text);// once per fetch; read below
-                                    if (playerType == FallbackPlayerType) {
+                                    if (streamInfo.BackupRecovery !== recovery || !streamInfo.IsShowingAd) break;
+                                    if (!playableVariant(m3u8Text)) {
+                                        if (!checking) streamInfo.BackupEncodingsM3U8Cache[playerType] = null;
+                                        break;
+                                    }
+                                    const backupHasAds = !backupIsLive(m3u8Text, hasAdTags(m3u8Text));
+                                    if (checking) {
+                                        const edge = getPlaylistEdgeMs(m3u8Text);
+                                        const mainEdge = getPlaylistEdgeMs(textStr);
+                                        if (backupHasAds || edge < recheck.edge || (mainEdge && mainEdge - edge > 10000)
+                                            || !/#EXTINF:[^\n]*,live/.test(m3u8Text)) break;
+                                        console.log('[AD DEBUG] Cararifle: recovered live backup (' + playerType + ') during the break');
+                                        streamInfo.BackupEncodingsM3U8Cache[playerType] = encodingsM3u8;
+                                        streamInfo.AllBackupsAdLadenAt = 0;
+                                        recovery.preferred = playerType;
+                                    } else if (recovery && backupHasAds && !isEnhanced && !holdingLastResort) {
+                                        if (recovery.preferred === playerType) recovery.preferred = null;
+                                        recovery.sources.set(playerType, { type: playerType, master: encodingsM3u8,
+                                            url: streamM3u8Url, mainUrl: url, edge: getPlaylistEdgeMs(m3u8Text) });
+                                    }
+                                    if (!checking && playerType == FallbackPlayerType) {
                                         fallbackM3u8 = m3u8Text;
                                         fallbackHasAds = backupHasAds;
                                     }
@@ -2815,6 +2910,7 @@ twitch-videoad.js text/javascript
                             console.log('[AD DEBUG] Backup stream error for ' + playerType + ': ' + err.message);
                         }
                     }
+                    if (checking || streamInfo.BackupRecovery !== recovery) break;
                     streamInfo.BackupEncodingsM3U8Cache[playerType] = null;
                     if (isFreshM3u8) {
                         break;
@@ -2846,7 +2942,20 @@ twitch-videoad.js text/javascript
             // would overwrite the cleared state and feed stale playlist data to the player,
             // causing buffer reconciliation failures and a forced reload. Check IsShowingAd
             // here to discard stale results.
-            if (backupM3u8 && streamInfo.IsShowingAd) {
+            if (backupM3u8 && streamInfo.IsShowingAd && streamInfo.BackupRecovery === recovery) {
+                if (recovery && !isEnhanced && !isDoingMinimalRequests && SimulatedAdsDepth === 0) {
+                    if (backupCommitHasAds && !holdingLastResort && backupCommitReason === 'last type tried, no fallback fetched') {
+                        // The normal hold also needs to start when the designated fallback failed.
+                        streamInfo.AllBackupsAdLadenAt = Date.now();
+                    }
+                    if (backupCommitHasAds && streamInfo.AllBackupsAdLadenAt > 0) {
+                        checkBackupInBackground(recovery, backupPlayerType, realFetch);
+                    } else if (!backupCommitHasAds) {
+                        if (holdingLastResort || hasAdTags(backupM3u8)) recovery.preferred = backupPlayerType;
+                        recovery.ready = null;
+                        recovery.sources.clear();
+                    }
+                }
                 if (!holdingLastResort && streamInfo.AllBackupsAdLadenAt > 0 && !hasAdTags(backupM3u8)) {
                     streamInfo.AllBackupsAdLadenAt = 0;
                 }
@@ -3127,6 +3236,7 @@ twitch-videoad.js text/javascript
                     streamInfo.ConsecutiveZeroStripBreaks = 0;
                 }
                 streamInfo.IsShowingAd = false;
+                streamInfo.BackupRecovery = null;
                 streamInfo.IsStrippingAdSegments = false;
                 streamInfo.NumStrippedAdSegments = 0;
                 streamInfo.ActiveBackupPlayerType = null;
@@ -5681,19 +5791,15 @@ twitch-videoad.js text/javascript
     };
 })();
 // MIT License
-//
 // Copyright (c) 2020-present TwitchAdSolutions Contributors
-//
 // Permission is hereby granted, free of charge, to any person obtaining a copy
 // of this software and associated documentation files (the "Software"), to deal
 // in the Software without restriction, including without limitation the rights
 // to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
 // copies of the Software, and to permit persons to whom the Software is
 // furnished to do so, subject to the following conditions:
-//
 // The above copyright notice and this permission notice shall be included in all
 // copies or substantial portions of the Software.
-//
 // THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 // IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 // FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
