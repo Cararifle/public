@@ -3669,6 +3669,47 @@ twitch-videoad.js text/javascript
         loggedOfflineSkipAt = now;
         console.log('[AD DEBUG] Offline (navigator.onLine=false) — skipping ' + what + '; it cannot succeed and would spend the recovery budget needed once the connection returns');
     }
+    // Twitch can pause its own video at readyState 2 after the first frames.
+    // The usual counter ignores paused elements, and a stalled worker may
+    // never report the end of a break. Keep one attempt per channel visit,
+    // even if setSrc replaces the video or temporarily removes the player.
+    function recoverStartupStall(pm, contentType) {
+        const path = document.location.pathname;
+        const now = Date.now();
+        let watch = playerBufferState.startup;
+        if (!watch || watch.path !== path) {
+            watch = playerBufferState.startup = { path, started: 0, stalled: 0, used: false };
+        }
+        if (watch.used || (watch.started && now - watch.started > 45000)) return;
+        const player = pm?.player;
+        const video = contentType === 'live' && player?.getHTMLVideoElement?.();
+        if (!video || video.ended || video.seeking || playerBufferState.userPauseIntent
+            || isDocumentHidden() || document.pictureInPictureElement || player.isPaused() || player.core?.paused
+            || (video.paused && !isPlayerBufferingPause()) || isOfflineNow()) {
+            watch.stalled = 0;
+            return;
+        }
+        // played also catches a burst shorter than one 600ms monitor tick.
+        if (!watch.started) {
+            if (!video.played?.length) return;
+            watch.started = now;
+        }
+        const moved = watch.time !== video.currentTime;
+        watch.time = video.currentTime;
+        if (moved || video.readyState >= 3 || (playerBufferState.lastReloadAt && now - playerBufferState.lastReloadAt < 15000)) {
+            watch.stalled = 0;
+            return;
+        }
+        if (!watch.stalled) watch.stalled = now;
+        if (now - watch.stalled < 10000) return;
+        // Don't restart a known ad pod. A stale banner alone must not block recovery.
+        const pollAge = now - playerBufferState.lastWorkerPollAt;
+        if (playerBufferState.allBackupsAdLaden && pollAge < 10000) return;
+        watch.used = true;
+        console.log('[AD DEBUG] Cararifle: startup stalled for ' + Math.round((now - watch.stalled) / 1000) + 's, readyState=' + video.readyState + ', recent playlist=' + (pollAge < 10000) + ', reloading player once');
+        doTwitchPlayerTask(false, true, 'early');
+        logRecoveryOutcome('Cararifle startup reload', 6000);
+    }
     function monitorPlayerBuffering() {
         // Always reschedule the next tick, even if the body throws — a single unexpected
         // exception (e.g. a Twitch-side player-shape change) would otherwise silently kill
@@ -4093,6 +4134,7 @@ twitch-videoad.js text/javascript
             playerBufferState.isLive = isLive;
             playerBufferState.contentType = contentType;
         }
+        try { recoverStartupStall(playerForMonitoringBuffering, contentType); } catch {}
         // Force immediate tick when tab becomes visible so stalls are caught fast on return
         if (typeof document !== 'undefined' && !monitorPlayerBuffering.visibilityHooked) {
             monitorPlayerBuffering.visibilityHooked = true;
