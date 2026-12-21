@@ -45,7 +45,7 @@ twitch-videoad.js text/javascript
         return;
     }
     window.twitchAdSolutionsVersion = ourTwitchAdSolutionsVersion;
-    console.log('[AD DEBUG] Cararifle 68.5.112-r1: backup recovery enabled');
+    console.log('[AD DEBUG] Cararifle 68.5.112-r1.1: backup recovery enabled');
     // Configuration and state shared between window and worker scopes
     function declareOptions(scope) {
         // 'twitch-stitched' catches the twitch-stitched-* DATERANGE class family
@@ -2713,11 +2713,15 @@ twitch-videoad.js text/javascript
                 if (index > 0) playerTypesToTry.unshift(...playerTypesToTry.splice(index, 1));
             }
             let recheck = null;
-            if (recovery?.ready && holdingLastResort && !isEnhanced && !isDoingMinimalRequests) {
+            if (recovery?.ready && (holdingLastResort || recovery.retryAfterMiss) && !isEnhanced && !isDoingMinimalRequests) {
                 const { candidate, edge, at } = recovery.ready;
                 recovery.ready = null;
-                if (candidate.mainUrl === url && candidate.type !== streamInfo.LastCommittedBackupPlayerType
+                if (candidate.mainUrl === url && (holdingLastResort ? candidate.type !== streamInfo.LastCommittedBackupPlayerType : playerTypesToTry.includes(candidate.type))
                     && Date.now() - at < 4000 && recovery.sources.get(candidate.type) === candidate) {
+                    // A failed final variant leaves the full list intact. Move the
+                    // recovered type to the front once, without trying it twice.
+                    const index = playerTypesToTry.indexOf(candidate.type);
+                    if (index >= 0) playerTypesToTry.splice(index, 1);
                     recheck = { ...candidate, edge };
                     playerTypesToTry.unshift(candidate.type);
                 }
@@ -2953,6 +2957,7 @@ twitch-videoad.js text/javascript
                     } else if (!backupCommitHasAds) {
                         if (holdingLastResort || hasAdTags(backupM3u8)) recovery.preferred = backupPlayerType;
                         recovery.ready = null;
+                        recovery.retryAfterMiss = false;
                         recovery.sources.clear();
                     }
                 }
@@ -3014,6 +3019,16 @@ twitch-videoad.js text/javascript
                 }
             } else if (backupM3u8 && !streamInfo.IsShowingAd) {
                 console.log('[AD DEBUG] Discarded stale backup commit (' + backupPlayerType + ', ' + (Date.now() - backupSearchStart) + 'ms) — break ended during search');
+            } else if (!backupM3u8 && streamInfo.IsShowingAd && streamInfo.BackupRecovery === recovery
+                && recovery?.sources.size && !isEnhanced && !isDoingMinimalRequests && SimulatedAdsDepth === 0
+                && IsAdStrippingEnabled && !holdingLastResort && !recovery.triedAfterMiss) {
+                // A failed or unavailable last variant leaves no backup to hold. Give a
+                // previously fetched session one chance before a full reload discards it.
+                recovery.triedAfterMiss = true;
+                recovery.retryAfterMiss = true;
+                recovery.retryUntil = Date.now() + 3000;
+                checkBackupInBackground(recovery, null, realFetch);
+                console.log('[AD DEBUG] Cararifle: checking an earlier session after the final backup failed');
             } else {
                 console.log('[AD DEBUG] No ad-free backup stream found — ads may leak. Tried: ' + playerTypesToTry.join(', '));
             }
@@ -3047,7 +3062,8 @@ twitch-videoad.js text/javascript
             // reload per ad in the pod (e.g. 2-ad pod = up to 2 early reloads).
             const recoveryThin = (streamInfo.RecoverySegments?.length || 0) < 3;
             const maxEarlyReloads = recoveryThin ? Math.max(2, streamInfo.PodLength || 1) : Math.max(1, streamInfo.PodLength || 1);
-            const effectiveThreshold = recoveryThin ? 1 : EarlyReloadPollThreshold;
+            const awaitingRetry = streamInfo.BackupRecovery?.retryAfterMiss && Date.now() < streamInfo.BackupRecovery.retryUntil;
+            const effectiveThreshold = awaitingRetry ? Infinity : recoveryThin ? 1 : EarlyReloadPollThreshold;
             // No early reload while every backup type had ads on the last full search. A reload
             // asks Twitch for a new session for the main stream: one more fresh token like the
             // ones that all just came back with ads. In the field log above both reloads came
